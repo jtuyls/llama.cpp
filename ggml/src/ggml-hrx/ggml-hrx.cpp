@@ -4,6 +4,7 @@
 #include "ggml-impl.h"
 
 #include "kernels/hrx_kernel_catalog.h"
+#include "prototype/hrx_pdi_catalog.h"  // PROTOTYPE: single-entry NPU PDI catalog
 #include "hrx_runtime.h"
 
 #include <algorithm>
@@ -44,6 +45,7 @@ struct ggml_backend_hrx_staging_arena {
 enum class ggml_backend_hrx_provider_kind {
     none,
     hsaco,
+    pdi,  // PROTOTYPE: NPU PDIR code object (iree-amd-aie / xrt-lite), dispatched by ordinal 0
 };
 
 enum class ggml_backend_hrx_topk_moe_variant {
@@ -1183,6 +1185,7 @@ struct ggml_backend_hrx_device_context {
     ggml_backend_hrx_op_provider gated_delta_net_s128_h32_qk16_tok1_nokda_beta_sigmoid_provider;
     ggml_backend_hrx_op_provider gated_delta_net_s128_h32_qk16_tok1_nokda_beta_sigmoid_gather_provider;
     ggml_backend_hrx_op_provider gated_delta_net_s128_h32_qk16_tok1_nokda_beta_sigmoid_direct_gather_provider;
+    ggml_backend_hrx_op_provider matmul_64x64_pdi_provider;  // PROTOTYPE: NPU objectFifo matmul
 };
 
 static void ggml_backend_hrx_unregister_stream(ggml_backend_hrx_device_context * device_context, hrx_stream_t stream);
@@ -2485,15 +2488,54 @@ static std::string ggml_backend_hrx_device_description(hrx_device_t device) {
 
 static const char * ggml_backend_hrx_kernel_gfx_target(const ggml_backend_hrx_device_context * device_context) {
     GGML_UNUSED(device_context);
-    return "gfx1100";
+    // PROTOTYPE: allow targeting the NPU (e.g. "npu4") without GPU-arch detection.
+    const char * env = std::getenv("GGML_HRX_GFX_TARGET");
+    return (env && *env) ? env : "gfx1100";
+}
+
+// PROTOTYPE: load an NPU PDIR (format "amdaie-pdi-fb") as a provider. The xrt-lite
+// HAL executable vtable implements only .destroy — lookup_export_by_name / export_info
+// crash — so we dispatch by ordinal 0 and synthesize export_info from the catalog ABI
+// instead of reflecting it. (Reflection would be the proper fix in iree-amd-aie.)
+static bool ggml_backend_hrx_load_pdi_provider(
+        ggml_backend_hrx_device_context * device_context,
+        const ggml_hrx_kernel_entry * entry,
+        ggml_backend_hrx_op_provider * provider) {
+    hrx_executable_t executable = nullptr;
+    if (!GGML_HRX_CHECK(hrx_executable_load_data(
+            device_context->device, entry->data, entry->data_size, entry->format, &executable))) {
+        GGML_LOG_WARN("%s: failed to load HRX PDI kernel %s (%s)\n", __func__, entry->name, entry->format);
+        return false;
+    }
+    provider->kind          = ggml_backend_hrx_provider_kind::pdi;
+    provider->executable    = executable;
+    provider->export_ordinal = 0;  // PDIR exposes a single entry at ordinal 0
+    provider->export_info    = {};
+    provider->export_info.binding_count    = entry->binding_count;
+    provider->export_info.parameter_count  = entry->parameter_count;
+    provider->export_info.constant_count   = entry->constants_size / sizeof(uint32_t);
+    provider->export_info.workgroup_size[0] = entry->workgroup_size[0];
+    provider->export_info.workgroup_size[1] = entry->workgroup_size[1];
+    provider->export_info.workgroup_size[2] = entry->workgroup_size[2];
+    provider->name = entry->name;
+    return true;
 }
 
 static bool ggml_backend_hrx_load_catalog_provider(
         ggml_backend_hrx_device_context * device_context,
         const char * name,
         ggml_backend_hrx_op_provider * provider) {
+    const char * gfx = ggml_backend_hrx_kernel_gfx_target(device_context);
+    // PROTOTYPE: on an NPU target, consult the single-entry PDI catalog first.
+    if (std::strncmp(gfx, "npu", 3) == 0) {
+        const ggml_hrx_kernel_entry * pdi = ggml_hrx_pdi_catalog_find(name, gfx);
+        if (pdi && pdi->data && pdi->data_size) {
+            return ggml_backend_hrx_load_pdi_provider(device_context, pdi, provider);
+        }
+        return false;  // no HSACO fallback on the NPU
+    }
     const ggml_hrx_kernel_entry * entry =
-        ggml_hrx_kernel_catalog_find(name, ggml_backend_hrx_kernel_gfx_target(device_context));
+        ggml_hrx_kernel_catalog_find(name, gfx);
     if (!entry || !entry->data || entry->data_size == 0) {
         return false;
     }
@@ -11562,6 +11604,72 @@ struct ggml_backend_hrx_active_graph_guard {
     }
 };
 
+// PROTOTYPE: dispatch a 64x64x64 i32 matmul through the NPU objectFifo PDI.
+// Gated tightly on shape/dtype; loads the single-entry PDI catalog lazily and
+// dispatches by ordinal 0 with bindings [src0, src1, dst], workgroup 1x1x1.
+static bool ggml_backend_hrx_try_dispatch_pdi_matmul(
+        ggml_backend_hrx_context * context, const ggml_tensor * node) {
+    const bool dbg = std::getenv("GGML_HRX_PDI_DEBUG") != nullptr;
+    const ggml_tensor * a = node->src[0];
+    const ggml_tensor * b = node->src[1];
+    if (!a || !b || node->type != GGML_TYPE_I32) return false;
+    const bool i32_in = a->type == GGML_TYPE_I32 && b->type == GGML_TYPE_I32;
+    const bool i8_in  = a->type == GGML_TYPE_I8  && b->type == GGML_TYPE_I8;
+    if (!i32_in && !i8_in) {
+        if (dbg) fprintf(stderr, "[pdi] type gate fail: dst=%d a=%d b=%d\n", node->type, a->type, b->type);
+        return false;
+    }
+    // Pick a catalogued PDI by (dtype, element counts) — robust to ggml ne ordering.
+    const int64_t na = ggml_nelements(a), nb = ggml_nelements(b), nd = ggml_nelements(node);
+    const char * kname = nullptr;
+    if (i32_in && na == 4096  && nb == 4096  && nd == 4096)  kname = "hrx_matmul_64x64_i32";
+    else if (i32_in && na == 32768 && nb == 32768 && nd == 16384) kname = "hrx_matmul_128x128x256_i32";
+    else if (i8_in  && na == 8192  && nb == 8192  && nd == 4096)  kname = "hrx_matmul_64x64x128_i8";
+    if (!kname) {
+        if (dbg) fprintf(stderr, "[pdi] no catalogued matmul for i8=%d na=%ld nb=%ld nd=%ld\n",
+                         (int)i8_in, (long)na, (long)nb, (long)nd);
+        return false;
+    }
+
+    auto * dc = context->device_context;
+    ggml_backend_hrx_op_provider & prov = dc->matmul_64x64_pdi_provider;  // reused, keyed by name
+    if (prov.kind == ggml_backend_hrx_provider_kind::none || prov.name != kname) {
+        prov.reset();
+        if (!ggml_backend_hrx_load_catalog_provider(dc, kname, &prov)) {
+            if (dbg) fprintf(stderr, "[pdi] provider load FAILED for %s\n", kname);
+            return false;
+        }
+        if (dbg) fprintf(stderr, "[pdi] provider loaded %s (kind=%d ordinal=%u)\n",
+                         kname, (int)prov.kind, prov.export_ordinal);
+    }
+    const ggml_backend_hrx_op_provider & p = prov;
+
+    hrx_buffer_ref_t refs[3];
+    if (!ggml_backend_hrx_tensor_buffer_ref(a, &refs[0]) ||
+        !ggml_backend_hrx_tensor_buffer_ref(b, &refs[1]) ||
+        !ggml_backend_hrx_tensor_buffer_ref(node, &refs[2])) {
+        if (dbg) fprintf(stderr, "[pdi] buffer_ref FAILED\n");
+        return false;
+    }
+
+    hrx_dispatch_config_t config = {};
+    config.workgroup_count[0] = 1;
+    config.workgroup_count[1] = 1;
+    config.workgroup_count[2] = 1;
+    const hrx_status_t status = ggml_backend_hrx_stream_dispatch(
+        context->stream, p.executable, p.export_ordinal, &config,
+        /*constants=*/nullptr, /*constants_size=*/0, refs, 3, HRX_DISPATCH_FLAG_NONE);
+    if (!hrx_status_is_ok(status)) {
+        if (dbg) fprintf(stderr, "[pdi] dispatch FAILED\n");
+        return false;
+    }
+    // Single dispatch never reaches the batch-submit threshold; submit it now so
+    // the end-of-graph hrx_stream_synchronize() actually waits on executed work.
+    const hrx_status_t fstatus = hrx_stream_flush(context->stream);
+    if (dbg) fprintf(stderr, "[pdi] dispatch ok, flush_ok=%d\n", (int)hrx_status_is_ok(fstatus));
+    return hrx_status_is_ok(fstatus);
+}
+
 static ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * context = static_cast<ggml_backend_hrx_context *>(backend->context);
     if (!ggml_backend_hrx_sync_graph_entry_streams(context->device_context, context->stream)) {
@@ -11580,6 +11688,10 @@ static ggml_status ggml_backend_hrx_graph_compute(ggml_backend_t backend, ggml_c
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         g_hrx_active_graph_node = node;
+        if (node->op == GGML_OP_MUL_MAT &&
+            ggml_backend_hrx_try_dispatch_pdi_matmul(context, node)) {
+            continue;  // PROTOTYPE: dispatched via NPU objectFifo PDI
+        }
         if (ggml_backend_hrx_trace_graph_enabled()) {
             std::fprintf(
                 stderr,
